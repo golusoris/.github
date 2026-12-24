@@ -73,8 +73,10 @@ PINNED = {
 
 CHECKPOINT_SCRIPT = ".config/lefthook/scripts/checkpoint.py"
 CHECKPOINT_COMMAND = f"sh .config/lefthook/python.sh -B {CHECKPOINT_SCRIPT} --event {{}} --json --marker"
-# Any other top-level key of lefthook.yml, such as extends, may change a hook from elsewhere.
-HOOK_NAME = re.compile(r"agent-[a-z-]+|(?:pre|post)-[a-z-]+|(?:prepare-)?commit-msg")
+# Top-level lefthook.yml keys that no hook depends on. One that is neither listed here nor
+# a hook, such as extends, may change a hook from elsewhere.
+LEFTHOOK_SETTINGS = {"assert_lefthook_installed", "colors", "min_version", "output"}
+HOOK_CONTENT = {"commands", "jobs", "scripts"}
 
 
 def read(name):
@@ -129,30 +131,35 @@ def rule_errors(name, text):
     return [f"{name}: if this text is right, update PINNED: {found!r}, pinned: {pinned!r}" for found, pinned in pairs if found != pinned]
 
 
+# Pull request options that ask for an approval beside the count.
+APPROVAL_OPTIONS = ("require_last_push_approval", "require_code_owner_review", "required_reviewers")
+
+
 def ruleset_errors(ruleset):
     """Return the review rules of CONTRIBUTING.md that the ruleset does not enforce on main."""
     rules = {rule["type"]: rule.get("parameters", {}) for rule in ruleset["rules"]}
     review = rules.get("pull_request", {})
     branches = ruleset["conditions"]["ref_name"]
     stated = {
-        "itself by the stated name": ruleset["name"] == "praetor-main-protection",
-        "anything while it is not active": ruleset["enforcement"] == "active",
-        "anything on main": (ruleset["target"], branches["exclude"]) == ("branch", [])
+        "the stated name": ruleset["name"] == "praetor-main-protection",
+        "active enforcement": ruleset["enforcement"] == "active",
+        "main, with no branch excluded": (ruleset["target"], branches["exclude"]) == ("branch", [])
         and not {"refs/heads/main", "~DEFAULT_BRANCH", "~ALL"}.isdisjoint(branches["include"]),
-        "the check that runs these tests": {"context": "make test"} in rules.get("required_status_checks", {}).get("required_status_checks", []),
+        "the check that runs these tests": "make test" in [check["context"] for check in rules.get("required_status_checks", {}).get("required_status_checks", [])],
         "signed commits": "required_signatures" in rules,
         "linear history": "required_linear_history" in rules,
         "resolved review threads": review.get("required_review_thread_resolution") is True,
-        "zero approvals": review.get("required_approving_review_count") == 0,
+        "zero approvals": review.get("required_approving_review_count") == 0 and not any(map(review.get, APPROVAL_OPTIONS)),
     }
-    return [f"ruleset does not enforce {rule}" for rule, holds in stated.items() if not holds]
+    return [f"ruleset does not have or enforce {rule}" for rule, holds in stated.items() if not holds]
 
 
 def checkpoint_errors(hooks, policy):
     """Return the checkpoint events the policy enables and lefthook does not run."""
     if not policy["enabled"]:
         return []
-    errors = [f"lefthook.yml has the top-level key {key}, which is no hook" for key in hooks if not HOOK_NAME.fullmatch(key)]
+    others = [key for key, value in hooks.items() if key not in LEFTHOOK_SETTINGS and not (isinstance(value, dict) and HOOK_CONTENT & set(value))]
+    errors = [f"lefthook.yml: {key} may change the hooks from elsewhere; if it cannot, add it to LEFTHOOK_SETTINGS" for key in others]
     for event in ("tool", "stop") if policy["on_stop"] else ("tool",):
         hook = f"agent-checkpoint-{event}"
         expected = {"commands": {"checkpoint": {"run": CHECKPOINT_COMMAND.format(event)}}}
@@ -292,6 +299,8 @@ class PlantedFaultTest(unittest.TestCase):
                 ("refs/heads/main", "refs/heads/other"),
                 ("praetor-main-protection", "other"),
                 ("make test", "other"),
+                ('"require_last_push_approval": false', '"require_last_push_approval": true'),
+                ('"require_code_owner_review": false', '"require_code_owner_review": true'),
                 ('"type": "required_status_checks"', '"type": "creation"'),
                 ("required_signatures", "creation"),
                 ("required_linear_history", "creation"),
@@ -320,6 +329,13 @@ class PlantedFaultTest(unittest.TestCase):
                 ("run: sh", "run: >-\n        sh\n          "),
             ],
         )
+
+    def test_harmless_settings_are_accepted(self):
+        """A setting that changes no hook, another hook and a check bound to an app are accepted."""
+        hooks = {"min_version": "2.0.0", "output": ["summary"], "lint": {"jobs": [{"run": "true"}]}}
+        self.assertEqual(checkpoint_errors(hooks, {"enabled": True, "on_stop": True})[2:], [])
+        ruleset = read(".github/rulesets/main.json").replace('"context": "make test"', '"context": "make test", "integration_id": 1')
+        self.assertEqual(ruleset_errors(json.loads(ruleset)), [])
 
     def test_disabled_checkpoints_need_no_job(self):
         """An event that the policy switches off needs no job."""
