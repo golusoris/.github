@@ -2,12 +2,11 @@
 
 Each statement was wrong once in review. A licence badge and a checkpoint job
 are parsed and compared with REUSE.toml and the checkpoint policy; a job must be
-exactly the one the engine writes. Prose cannot
-be judged by a pattern, so the rules are pinned word for word in PINNED: all of
-CONTRIBUTING.md, and all of the profile sections in RULE_SECTIONS. A changed
-rule fails until the same pull request changes the pinned text too. The review
-rules are also compared with the ruleset. A rule written in another profile
-section is not noticed.
+exactly the one the engine writes. Prose cannot be judged by a pattern, so the
+rules are pinned word for word in PINNED: all of CONTRIBUTING.md, and all of the
+profile sections in RULE_SECTIONS. A changed rule fails until the same pull
+request changes the pinned text too. The review rules are also compared with the
+ruleset. A rule written in another profile section is not noticed.
 """
 
 import json
@@ -131,8 +130,8 @@ def rule_errors(name, text):
     return [f"{name}: if this text is right, update PINNED: {found!r}, pinned: {pinned!r}" for found, pinned in pairs if found != pinned]
 
 
-# Pull request options that ask for an approval beside the count.
-APPROVAL_OPTIONS = ("require_last_push_approval", "require_code_owner_review", "required_reviewers")
+# Two pull request options that ask for an approval beside the count.
+APPROVAL_OPTIONS = ("require_last_push_approval", "require_code_owner_review")
 
 
 def ruleset_errors(ruleset):
@@ -225,6 +224,7 @@ class PlantedFaultTest(unittest.TestCase):
                 ("img.shields.io", "example.org"),
                 (self.BADGE, self.BADGE + "\n![License][mit]"),
                 (self.BADGE, ""),
+                (self.BADGE, self.BADGE.removeprefix("[").removesuffix("](REUSE.toml)")),
                 (self.BADGE, self.BADGE * 2),
                 (self.BADGE, f"<!-- {self.BADGE} -->"),
                 (self.BADGE, self.BADGE + "![Licence](https://img.shields.io/badge/Terms-MIT-blue)"),
@@ -330,12 +330,28 @@ class PlantedFaultTest(unittest.TestCase):
             ],
         )
 
+    def test_unreadable_licences_are_refused(self):
+        """A badge that names no licence does not match a REUSE.toml that gives none."""
+        self.assertNotEqual(licence_badge_errors("[![License](https://img.shields.io/badge/x)](REUSE.toml)", "REUSE.toml", set()), [])
+
     def test_harmless_settings_are_accepted(self):
-        """A setting that changes no hook, another hook and a check bound to an app are accepted."""
-        hooks = {"min_version": "2.0.0", "output": ["summary"], "lint": {"jobs": [{"run": "true"}]}}
-        self.assertEqual(checkpoint_errors(hooks, {"enabled": True, "on_stop": True})[2:], [])
-        ruleset = read(".github/rulesets/main.json").replace('"context": "make test"', '"context": "make test", "integration_id": 1')
-        self.assertEqual(ruleset_errors(json.loads(ruleset)), [])
+        """A setting that changes no hook and another hook of each kind are accepted."""
+        hooks = {"agent-checkpoint-tool": {"commands": {"checkpoint": {"run": CHECKPOINT_COMMAND.format("tool")}}}}
+        hooks |= {"min_version": "2.0.0", "output": ["summary"], "colors": False, "assert_lefthook_installed": True}
+        hooks |= {"lint": {"jobs": [{"run": "true"}]}, "test": {"commands": {}}, "build": {"scripts": {}}}
+        self.assertEqual(checkpoint_errors(hooks, {"enabled": True, "on_stop": False}), [])
+
+    def test_equal_rulesets_are_accepted(self):
+        """A check bound to an app and each way to name the main branch are accepted."""
+        text = read(".github/rulesets/main.json")
+        for old, new in (
+            ('"context": "make test"', '"context": "make test", "integration_id": 1'),
+            ('"refs/heads/main"', '"~DEFAULT_BRANCH"'),
+            ('"refs/heads/main"', '"~ALL"'),
+        ):
+            with self.subTest(new=new):
+                self.assertIn(old, text)
+                self.assertEqual(ruleset_errors(json.loads(text.replace(old, new))), [])
 
     def test_disabled_checkpoints_need_no_job(self):
         """An event that the policy switches off needs no job."""

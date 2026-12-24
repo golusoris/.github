@@ -63,8 +63,7 @@ The suite checks what this repository publishes to the organisation:
   the hook the engine writes for each event that the checkpoint policy enables.
   `CONTRIBUTING.md` and the profile sections "Contribute" and "Standards &
   Governance" are pinned word for word: change the pinned text in the same pull
-  request. The ruleset file must enforce the review rules that
-  `CONTRIBUTING.md` states
+  request. The ruleset file must have the settings behind those review rules
   ([`tests/test_statements.py`](tests/test_statements.py)).
 
 The [Links workflow](.github/workflows/links.yml) checks external links with
