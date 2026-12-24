@@ -61,7 +61,7 @@ The suite checks what this repository publishes to the organisation:
   ([`tests/test_suppression_exceptions.py`](tests/test_suppression_exceptions.py)).
 - The licence badges name the licences of `REUSE.toml`, and `lefthook.yml` runs
   the checkpoints that the checkpoint policy enables. `CONTRIBUTING.md` and the profile
-  paragraphs about commits, titles and reviews are pinned word for word:
+  sections "Contribute" and "Standards & Governance" are pinned word for word:
   change the pinned text in the same pull request. The ruleset file must
   enforce the review rules that `CONTRIBUTING.md` states
   ([`tests/test_statements.py`](tests/test_statements.py)).

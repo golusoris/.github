@@ -3,10 +3,10 @@
 Each statement was wrong once in review. A licence badge and a checkpoint job
 are parsed and compared with REUSE.toml and the checkpoint policy. Prose cannot
 be judged by a pattern, so the rules are pinned word for word in PINNED: all of
-CONTRIBUTING.md, and each profile paragraph that uses one of RULE_WORDS. A
-changed rule fails until the same pull request changes the pinned text too. The
-review rules are also compared with the ruleset. A new profile paragraph without
-one of those words is not noticed.
+CONTRIBUTING.md, and all of the profile sections in RULE_SECTIONS. A changed
+rule fails until the same pull request changes the pinned text too. The review
+rules are also compared with the ruleset. A rule written in another profile
+section is not noticed.
 """
 
 import json
@@ -20,9 +20,11 @@ import yaml
 from .repo_checks import ROOT
 
 LINKED_IMAGE = re.compile(r"\[!\[([^\]]*)\]\(([^)]*)\)\]\(([^)]*)\)")
+IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 LICENCE_WORD = re.compile(r"licen[cs]e", re.IGNORECASE)
-LICENCE_FIELD = re.compile(r"""^\s*SPDX-License-Identifier\s*=\s*(\[[^\]]*\]|"[^"]*"|'[^']*')""", re.MULTILINE)
+LICENCE_FIELD = re.compile(r"""^\s*SPDX-License-Identifier\s*=\s*(\[[^\]]*\]|"[^"]+"|'[^']+')""", re.MULTILINE)
+LICENCE_KEY = re.compile(r"^[^#\n]*SPDX-License-Identifier", re.MULTILINE)
 QUOTED = re.compile(r"""["']([^"']+)["']""")
 OPERATOR = re.compile(r"\s+(?:AND|OR|WITH)\s+|[()]")
 BADGE_PATH = "https://img.shields.io/badge/"
@@ -32,11 +34,8 @@ LICENCE_PAGES = {
     "profile/README.md": "https://github.com/golusoris/.github/blob/main/profile/README.md#upstream-and-licence",
 }
 
-RULE_WORDS = re.compile(
-    r"\b(?:un)?(?:sign(?:s|ed|ing|atures?|-off)?|verified)\b|\b(?:gpg|dco|trailers?|commits?|titles?|threads?|comments?|reviews?)\b"
-    r"|\b(?:resolv|approv|merg)",
-    re.IGNORECASE,
-)
+# The profile sections that state contribution rules.
+RULE_SECTIONS = ("Contribute", "Standards & Governance")
 PINNED = {
     "CONTRIBUTING.md": [
         "# Contributing",
@@ -56,10 +55,12 @@ PINNED = {
         "Report vulnerabilities as described in [SECURITY.md](SECURITY.md), never in a public issue.",
     ],
     "profile/README.md": [
+        "## Contribute",
         "Start with [CONTRIBUTING.md](https://github.com/golusoris/.github/blob/main/CONTRIBUTING.md) for"
         " contribution guidelines, signing expectations, and Conventional Commits conventions. Report"
         " vulnerabilities privately as described in"
         " [SECURITY.md](https://github.com/golusoris/.github/blob/main/SECURITY.md).",
+        "## Standards & Governance",
         "The `golusoris/.github` repository declares the 21 invariants of the High-Integrity Systems Standard"
         " (HISS) from [Praetor](https://github.com/cordanaLLM/praetor) in"
         " [`AGENTS.md`](https://github.com/golusoris/.github/blob/main/AGENTS.md). Its table names the check that"
@@ -83,8 +84,11 @@ def read(name):
 
 
 def licences_of(reuse):
-    """Return the licence identifiers that a REUSE.toml text assigns."""
-    names = (name for field in LICENCE_FIELD.findall(reuse) for name in QUOTED.findall(field))
+    """Return the licence identifiers that a REUSE.toml text assigns, none if one is in a form not read."""
+    fields = LICENCE_FIELD.findall(reuse)
+    if len(fields) != len(LICENCE_KEY.findall(reuse)):
+        return set()
+    names = (name for field in fields for name in QUOTED.findall(field))
     return {part for name in names for part in OPERATOR.split(name) if part}
 
 
@@ -97,9 +101,11 @@ def badge_licences(address):
 
 def licence_badge_errors(text, page, licences):
     """Return where the one licence badge disagrees with the licences or its page."""
-    badges = [badge for badge in LINKED_IMAGE.findall(HTML_COMMENT.sub("", text)) if LICENCE_WORD.search(badge[0] + badge[1])]
-    if len(badges) != 1 or not licences:
-        return [f"{len(badges)} licence badges and {len(licences)} licences found"]
+    shown = HTML_COMMENT.sub("", text)
+    images = [image for image in IMAGE.findall(shown) if LICENCE_WORD.search(image)]
+    badges = [badge for badge in LINKED_IMAGE.findall(shown) if LICENCE_WORD.search(badge[0] + badge[1])]
+    if len(images) != 1 or len(badges) != 1 or not licences:
+        return [f"{len(images)} licence images, {len(badges)} linked, and {len(licences)} licences found"]
     _, address, target = badges[0]
     errors = []
     if badge_licences(address) != licences:
@@ -110,10 +116,12 @@ def licence_badge_errors(text, page, licences):
 
 
 def rule_paragraphs(name, text):
-    """Return the paragraphs that state rules, without badges, HTML comments and line breaks."""
-    prose = LINKED_IMAGE.sub("", HTML_COMMENT.sub("", text))
-    paragraphs = [" ".join(paragraph.split()) for paragraph in re.split(r"\n\s*\n", prose)]
-    return [entry for entry in paragraphs if entry and (name == "CONTRIBUTING.md" or RULE_WORDS.search(entry))]
+    """Return the paragraphs that state rules, without HTML comments and line breaks."""
+    sections = re.split(r"^(?=## )", HTML_COMMENT.sub("", text), flags=re.MULTILINE)
+    if name != "CONTRIBUTING.md":
+        sections = [section for section in sections if section.partition("\n")[0].removeprefix("## ").strip() in RULE_SECTIONS]
+    paragraphs = re.split(r"\n\s*\n", "\n\n".join(sections))
+    return [" ".join(paragraph.split()) for paragraph in paragraphs if paragraph.strip()]
 
 
 def rule_errors(name, text):
@@ -130,7 +138,8 @@ def ruleset_errors(ruleset):
     stated = {
         "itself by the stated name": ruleset["name"] == "praetor-main-protection",
         "anything while it is not active": ruleset["enforcement"] == "active",
-        "anything on main": (ruleset["target"], branches["exclude"]) == ("branch", []) and "refs/heads/main" in branches["include"],
+        "anything on main": (ruleset["target"], branches["exclude"]) == ("branch", []) 
+        and not {"refs/heads/main", "~DEFAULT_BRANCH", "~ALL"}.isdisjoint(branches["include"]),
         "required checks": bool(rules.get("required_status_checks", {}).get("required_status_checks")),
         "signed commits": "required_signatures" in rules,
         "linear history": "required_linear_history" in rules,
@@ -149,12 +158,16 @@ def hook_jobs(hook):
 
 def runs_checkpoint(job, event):
     """Return whether an unconditional job runs the checkpoint script for the event."""
-    if set(job) - JOB_KEYS:
+    command = job.get("run", "").strip()
+    # The shell ends a command at a line break, which shlex reads as a space.
+    if set(job) - JOB_KEYS or "\n" in command:
         return False
-    words = shlex.split(job.get("run", "").replace("--event=", "--event "))
+    words = shlex.split(command)
     size = len(CHECKPOINT_COMMAND)
-    options = [word for word in words[size:] if word not in ("--json", "--marker")]
-    return words[:size] == CHECKPOINT_COMMAND and options == ["--event", event]
+    options = " ".join(words[size:]).replace(f"--event={event}", f"--event {event}").split(" ")
+    at = options.index("--event") if "--event" in options else len(options)
+    others = {*options[:at], *options[at + 2 :]}
+    return words[:size] == CHECKPOINT_COMMAND and options[at : at + 2] == ["--event", event] and others <= {"--json", "--marker"}
 
 
 def checkpoint_errors(hooks, policy):
@@ -179,7 +192,7 @@ class RepositoryTest(unittest.TestCase):
                 self.assertEqual(licence_badge_errors(read(name), page, licences_of(read("REUSE.toml"))), [])
 
     def test_rule_paragraphs(self):
-        """The rule paragraphs are the pinned ones."""
+        """CONTRIBUTING.md and the rule sections of the profile are the pinned ones."""
         for name in PINNED:
             with self.subTest(name=name):
                 self.assertEqual(rule_errors(name, read(name)), [])
@@ -227,16 +240,21 @@ class PlantedFaultTest(unittest.TestCase):
                 (self.BADGE, ""),
                 (self.BADGE, self.BADGE * 2),
                 (self.BADGE, f"<!-- {self.BADGE} -->"),
+                (self.BADGE, self.BADGE + "![Licence](https://img.shields.io/badge/Terms-MIT-blue)"),
+                (self.BADGE, self.BADGE + '<img src="https://img.shields.io/badge/License-MIT-blue">'),
                 (self.BADGE, self.BADGE + "[![Licence](https://img.shields.io/badge/Terms-MIT-blue)](LICENSE)"),
             ],
         )
 
     def test_licence_fields(self):
-        """Every form REUSE accepts for a licence is read; a comment is not."""
+        """A string, an expression and an array are read, a comment is not, any other form gives no licence."""
         for field in ('"A OR B"', '["A", "B"]', "[\n  'A',\n  '(B)',\n]"):
             with self.subTest(field=field):
                 self.assertEqual(licences_of(f'# SPDX-License-Identifier = "C"\nSPDX-License-Identifier = {field}\n'), {"A", "B"})
         self.assertEqual(licences_of('SPDX-FileCopyrightText = "A"'), set())
+        for line in ('"SPDX-License-Identifier" = "B"', 'SPDX-License-Identifier = """B"""'):
+            with self.subTest(line=line):
+                self.assertEqual(licences_of(f'SPDX-License-Identifier = "A"\n{line}\n'), set())
 
     def test_contributing_rules(self):
         """The faults review found, and rules added beside the right ones."""
@@ -265,9 +283,17 @@ class PlantedFaultTest(unittest.TestCase):
                 ("Pull request titles follow", "Commits follow"),
                 ("<!-- ## End -->", "The trailer counts as the signature."),
                 ("<!-- ## End -->", "Pull request titles may take any form."),
-                ("<!-- ## End -->", "Unsigned work is accepted."),
+                ("<!-- ## End -->", "Every pull request must be reviewed by two maintainers."),
+                ("<!-- ## End -->", "Any other sentence."),
+                ("<!-- ## End -->", "## Contribute\n\nAsk first."),
+                ("## Contribute", "## Other"),
             ],
         )
+
+    def test_other_profile_sections_are_free(self):
+        """A profile section that states no rules can change."""
+        name = "profile/README.md"
+        self.assertEqual(rule_errors(name, "Intro.\n\n## Apps\n\nText.\n\n" + "\n\n".join(PINNED[name]) + "\n\n## Support\n\nText.\n"), [])
 
     def test_line_breaks_are_free(self):
         """The same words on other lines pass."""
@@ -309,6 +335,10 @@ class PlantedFaultTest(unittest.TestCase):
                 ("--event stop", "--event stopx"),
                 ("run: sh", "run: echo sh"),
                 ("--marker", "--marker || true"),
+                ("--event stop --json", "--event --json stop"),
+                ("--event stop", "--event= stop"),
+                (f"run: {self.JOB}", "run: >-\n        " + self.JOB.replace(" --event", "\n          --event")),
+                (f"run: {self.JOB}", "run: |-\n        " + self.JOB.replace(" --event", "\n        --event")),
                 ("      run:", "      skip: true\n      run:"),
                 ("  commands:", "  skip: true\n  commands:"),
             ],
