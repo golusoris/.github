@@ -1,7 +1,8 @@
 """Statements in the health files that must agree with the files they describe.
 
 Each statement was wrong once in review. A licence badge and a checkpoint job
-are parsed and compared with REUSE.toml and the checkpoint policy. Prose cannot
+are parsed and compared with REUSE.toml and the checkpoint policy; a job must be
+exactly the one the engine writes. Prose cannot
 be judged by a pattern, so the rules are pinned word for word in PINNED: all of
 CONTRIBUTING.md, and all of the profile sections in RULE_SECTIONS. A changed
 rule fails until the same pull request changes the pinned text too. The review
@@ -11,7 +12,6 @@ section is not noticed.
 
 import json
 import re
-import shlex
 import unittest
 from itertools import zip_longest
 
@@ -20,7 +20,7 @@ import yaml
 from .repo_checks import ROOT
 
 LINKED_IMAGE = re.compile(r"\[!\[([^\]]*)\]\(([^)]*)\)\]\(([^)]*)\)")
-IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>")
+IMAGE = re.compile(r"!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])|<img\b[^>]*>")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 LICENCE_WORD = re.compile(r"licen[cs]e", re.IGNORECASE)
 LICENCE_FIELD = re.compile(r"""^\s*SPDX-License-Identifier\s*=\s*(\[[^\]]*\]|"[^"]+"|'[^']+')""", re.MULTILINE)
@@ -72,10 +72,9 @@ PINNED = {
 }
 
 CHECKPOINT_SCRIPT = ".config/lefthook/scripts/checkpoint.py"
-# A hook or job with any other key may be skipped, so it does not count.
-HOOK_KEYS = {"commands", "jobs", "parallel", "follow"}
-JOB_KEYS = {"name", "run", "fail_text", "priority"}
-CHECKPOINT_COMMAND = ["sh", ".config/lefthook/python.sh", "-B", CHECKPOINT_SCRIPT]
+CHECKPOINT_COMMAND = f"sh .config/lefthook/python.sh -B {CHECKPOINT_SCRIPT} --event {{}} --json --marker"
+# Any other top-level key of lefthook.yml, such as extends, may change a hook from elsewhere.
+HOOK_NAME = re.compile(r"agent-[a-z-]+|(?:pre|post)-[a-z-]+|(?:prepare-)?commit-msg")
 
 
 def read(name):
@@ -108,7 +107,7 @@ def licence_badge_errors(text, page, licences):
         return [f"{len(images)} licence images, {len(badges)} linked, and {len(licences)} licences found"]
     _, address, target = badges[0]
     errors = []
-    if badge_licences(address) != licences:
+    if not address.startswith(BADGE_PATH) or badge_licences(address) != licences:
         errors.append(f"licence badge {address} does not name exactly {sorted(licences)}")
     if target != page:
         errors.append(f"licence badge links {target} instead of {page}")
@@ -138,9 +137,9 @@ def ruleset_errors(ruleset):
     stated = {
         "itself by the stated name": ruleset["name"] == "praetor-main-protection",
         "anything while it is not active": ruleset["enforcement"] == "active",
-        "anything on main": (ruleset["target"], branches["exclude"]) == ("branch", []) 
+        "anything on main": (ruleset["target"], branches["exclude"]) == ("branch", [])
         and not {"refs/heads/main", "~DEFAULT_BRANCH", "~ALL"}.isdisjoint(branches["include"]),
-        "required checks": bool(rules.get("required_status_checks", {}).get("required_status_checks")),
+        "the check that runs these tests": {"context": "make test"} in rules.get("required_status_checks", {}).get("required_status_checks", []),
         "signed commits": "required_signatures" in rules,
         "linear history": "required_linear_history" in rules,
         "resolved review threads": review.get("required_review_thread_resolution") is True,
@@ -149,37 +148,17 @@ def ruleset_errors(ruleset):
     return [f"ruleset does not enforce {rule}" for rule, holds in stated.items() if not holds]
 
 
-def hook_jobs(hook):
-    """Return the jobs of a lefthook hook in either syntax; none if it has a key that may skip it."""
-    if set(hook) - HOOK_KEYS:
-        return []
-    return [*(hook.get("commands") or {}).values(), *(hook.get("jobs") or [])]
-
-
-def runs_checkpoint(job, event):
-    """Return whether an unconditional job runs the checkpoint script for the event."""
-    command = job.get("run", "").strip()
-    # The shell ends a command at a line break, which shlex reads as a space.
-    if set(job) - JOB_KEYS or "\n" in command:
-        return False
-    words = shlex.split(command)
-    size = len(CHECKPOINT_COMMAND)
-    options = " ".join(words[size:]).replace(f"--event={event}", f"--event {event}").split(" ")
-    at = options.index("--event") if "--event" in options else len(options)
-    others = {*options[:at], *options[at + 2 :]}
-    return words[:size] == CHECKPOINT_COMMAND and options[at : at + 2] == ["--event", event] and others <= {"--json", "--marker"}
-
-
 def checkpoint_errors(hooks, policy):
     """Return the checkpoint events the policy enables and lefthook does not run."""
     if not policy["enabled"]:
         return []
-    events = ("tool", "stop") if policy["on_stop"] else ("tool",)
-    return [
-        f"lefthook.yml has no job that always runs the {event} checkpoint"
-        for event in events
-        if not any(runs_checkpoint(job, event) for job in hook_jobs(hooks.get(f"agent-checkpoint-{event}") or {}))
-    ]
+    errors = [f"lefthook.yml has the top-level key {key}, which is no hook" for key in hooks if not HOOK_NAME.fullmatch(key)]
+    for event in ("tool", "stop") if policy["on_stop"] else ("tool",):
+        hook = f"agent-checkpoint-{event}"
+        expected = {"commands": {"checkpoint": {"run": CHECKPOINT_COMMAND.format(event)}}}
+        if hooks.get(hook) != expected:
+            errors.append(f"lefthook.yml: {hook} is {hooks.get(hook)} instead of {expected}")
+    return errors
 
 
 class RepositoryTest(unittest.TestCase):
@@ -212,7 +191,6 @@ class PlantedFaultTest(unittest.TestCase):
     """Each fault is planted in a correct text and must be refused."""
 
     BADGE = "[![License](https://img.shields.io/badge/License-EUPL--1.2_·_CC--BY--SA--4.0-3b82f6?style=flat)](REUSE.toml)"
-    JOB = f"sh .config/lefthook/python.sh -B {CHECKPOINT_SCRIPT} --event stop --json --marker"
 
     def assertRefused(self, check, text, faults):
         """Assert the text passes and each (old, new) replacement applies and is refused."""
@@ -237,6 +215,8 @@ class PlantedFaultTest(unittest.TestCase):
                 ("4.0-3b", "4.0_·_MIT-3b"),
                 ("EUPL--1.2", "EUPL--1.20"),
                 ("](REUSE.toml)", "](LICENSE)"),
+                ("img.shields.io", "example.org"),
+                (self.BADGE, self.BADGE + "\n![License][mit]"),
                 (self.BADGE, ""),
                 (self.BADGE, self.BADGE * 2),
                 (self.BADGE, f"<!-- {self.BADGE} -->"),
@@ -311,6 +291,7 @@ class PlantedFaultTest(unittest.TestCase):
                 ('"exclude": []', '"exclude": ["refs/heads/main"]'),
                 ("refs/heads/main", "refs/heads/other"),
                 ("praetor-main-protection", "other"),
+                ("make test", "other"),
                 ('"type": "required_status_checks"', '"type": "creation"'),
                 ("required_signatures", "creation"),
                 ("required_linear_history", "creation"),
@@ -319,37 +300,30 @@ class PlantedFaultTest(unittest.TestCase):
             ],
         )
 
-    def check_stop_job(self, text):
-        """Check a hook file that holds only the stop job next to a right tool job."""
-        tool = {"jobs": [{"run": self.JOB.replace("stop", "tool")}]}
-        return checkpoint_errors({**yaml.safe_load(text), "agent-checkpoint-tool": tool}, {"enabled": True, "on_stop": True})
-
     def test_checkpoint_job(self):
-        """A missing, renamed, conditional or merely printed checkpoint job is refused."""
+        """A missing, renamed, conditional, changed or merely printed checkpoint job is refused."""
+        policy = {"enabled": True, "on_stop": True}
         self.assertRefused(
-            self.check_stop_job,
-            f"agent-checkpoint-stop:\n  commands:\n    checkpoint:\n      run: {self.JOB}\n",
+            lambda text: checkpoint_errors(yaml.safe_load(text), policy),
+            "".join(f"agent-checkpoint-{event}:\n  commands:\n    checkpoint:\n      run: {CHECKPOINT_COMMAND.format(event)}\n" for event in ("tool", "stop")),
             [
                 ("agent-checkpoint-stop:", "agent-other:"),
+                ("agent-checkpoint-tool:", "extends: [extra.yml]\nagent-checkpoint-tool:"),
                 ("--event stop", "--event tool"),
-                ("--event stop", "--event stopx"),
+                ("--event stop --json", "--event --json stop"),
+                ("--event stop --json --marker", '--event stop "--json --marker"'),
+                ("--event tool", '"--event tool"'),
                 ("run: sh", "run: echo sh"),
                 ("--marker", "--marker || true"),
-                ("--event stop --json", "--event --json stop"),
-                ("--event stop", "--event= stop"),
-                (f"run: {self.JOB}", "run: >-\n        " + self.JOB.replace(" --event", "\n          --event")),
-                (f"run: {self.JOB}", "run: |-\n        " + self.JOB.replace(" --event", "\n        --event")),
                 ("      run:", "      skip: true\n      run:"),
                 ("  commands:", "  skip: true\n  commands:"),
+                ("run: sh", "run: >-\n        sh\n          "),
             ],
         )
 
-    def test_equal_checkpoint_forms_pass(self):
-        """The jobs syntax and --event=stop are the same job; a disabled event needs none."""
-        job = {"name": "checkpoint", "run": self.JOB.replace("--event stop", "--event=stop"), "fail_text": "x", "priority": 1}
-        self.assertTrue(runs_checkpoint(job, "stop"))
-        self.assertEqual(hook_jobs({"parallel": False, "jobs": [job]}), [job])
-        tool = {"agent-checkpoint-tool": {"jobs": [{"run": self.JOB.replace("stop", "tool")}]}}
+    def test_disabled_checkpoints_need_no_job(self):
+        """An event that the policy switches off needs no job."""
+        tool = {"agent-checkpoint-tool": {"commands": {"checkpoint": {"run": CHECKPOINT_COMMAND.format("tool")}}}}
         self.assertEqual(checkpoint_errors(tool, {"enabled": True, "on_stop": False}), [])
         self.assertEqual(checkpoint_errors({}, {"enabled": False, "on_stop": True}), [])
 

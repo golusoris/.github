@@ -59,11 +59,12 @@ The suite checks what this repository publishes to the organisation:
   pragmas, `fmt` and `isort` directives) has an adjacent, dated exception for that
   file with a valid interval and no expired or orphaned record
   ([`tests/test_suppression_exceptions.py`](tests/test_suppression_exceptions.py)).
-- The licence badges name the licences of `REUSE.toml`, and `lefthook.yml` runs
-  the checkpoints that the checkpoint policy enables. `CONTRIBUTING.md` and the profile
-  sections "Contribute" and "Standards & Governance" are pinned word for word:
-  change the pinned text in the same pull request. The ruleset file must
-  enforce the review rules that `CONTRIBUTING.md` states
+- The licence badges name the licences of `REUSE.toml`. `lefthook.yml` has exactly
+  the hook the engine writes for each event that the checkpoint policy enables.
+  `CONTRIBUTING.md` and the profile sections "Contribute" and "Standards &
+  Governance" are pinned word for word: change the pinned text in the same pull
+  request. The ruleset file must enforce the review rules that
+  `CONTRIBUTING.md` states
   ([`tests/test_statements.py`](tests/test_statements.py)).
 
 The [Links workflow](.github/workflows/links.yml) checks external links with
