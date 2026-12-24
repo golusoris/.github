@@ -2,17 +2,18 @@
 
 Each statement was wrong once in review. A licence badge and a checkpoint job
 are parsed and compared with REUSE.toml and the checkpoint policy. Prose cannot
-be judged by a pattern: the paragraphs that state the signing, title and review
-rules are pinned word for word in RULE_PARAGRAPHS, so a changed or added rule
-fails until the same pull request changes the pinned text too. The signing and
-review rules are also compared with the ruleset.
+be judged by a pattern, so the rules are pinned word for word in PINNED: all of
+CONTRIBUTING.md, and each profile paragraph that uses one of RULE_WORDS. A
+changed rule fails until the same pull request changes the pinned text too. The
+review rules are also compared with the ruleset. A new profile paragraph without
+one of those words is not noticed.
 """
 
 import json
 import re
 import shlex
-import tomllib
 import unittest
+from itertools import zip_longest
 
 import yaml
 
@@ -20,6 +21,10 @@ from .repo_checks import ROOT
 
 LINKED_IMAGE = re.compile(r"\[!\[([^\]]*)\]\(([^)]*)\)\]\(([^)]*)\)")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+LICENCE_WORD = re.compile(r"licen[cs]e", re.IGNORECASE)
+LICENCE_FIELD = re.compile(r"""^\s*SPDX-License-Identifier\s*=\s*(\[[^\]]*\]|"[^"]*"|'[^']*')""", re.MULTILINE)
+QUOTED = re.compile(r"""["']([^"']+)["']""")
+OPERATOR = re.compile(r"\s+(?:AND|OR|WITH)\s+|[()]")
 BADGE_PATH = "https://img.shields.io/badge/"
 # The page each badge must open; both name every licence, a licence text does not.
 LICENCE_PAGES = {
@@ -28,11 +33,15 @@ LICENCE_PAGES = {
 }
 
 RULE_WORDS = re.compile(
-    r"\bsign(?:s|ed|ing|atures?|-off)?\b|\btrailers?\b|git commit|\bconventional commits?\b|\bresolv|\bthreads?\b|\bcomments?\b",
+    r"\b(?:un)?(?:sign(?:s|ed|ing|atures?|-off)?|verified)\b|\b(?:gpg|dco|trailers?|commits?|titles?|threads?|comments?|reviews?)\b"
+    r"|\b(?:resolv|approv|merg)",
     re.IGNORECASE,
 )
-RULE_PARAGRAPHS = {
+PINNED = {
     "CONTRIBUTING.md": [
+        "# Contributing",
+        "This file covers every golusoris repository that ships no `CONTRIBUTING.md` of its own.",
+        "## Review",
         "golusoris has a single maintainer. Pull requests merge once the required checks pass and need no approving"
         " review; the `praetor-main-protection` ruleset requires zero approvals, signed commits and linear history."
         " This holds until a second maintainer joins.",
@@ -40,8 +49,11 @@ RULE_PARAGRAPHS = {
         " answered, and each review thread is resolved, before the pull request merges: the ruleset blocks merging"
         " while a review thread is unresolved. A top-level comment, such as a bot's walkthrough, has no thread to"
         " resolve. No bot review counts as an approval.",
+        "## Commits",
         "Commits are signed and carry a `Signed-off-by` trailer (`git commit -s -S`). Pull request titles follow"
         " [Conventional Commits](https://www.conventionalcommits.org/).",
+        "## Security issues",
+        "Report vulnerabilities as described in [SECURITY.md](SECURITY.md), never in a public issue.",
     ],
     "profile/README.md": [
         "Start with [CONTRIBUTING.md](https://github.com/golusoris/.github/blob/main/CONTRIBUTING.md) for"
@@ -59,6 +71,9 @@ RULE_PARAGRAPHS = {
 }
 
 CHECKPOINT_SCRIPT = ".config/lefthook/scripts/checkpoint.py"
+# A hook or job with any other key may be skipped, so it does not count.
+HOOK_KEYS = {"commands", "jobs", "parallel", "follow"}
+JOB_KEYS = {"name", "run", "fail_text", "priority"}
 CHECKPOINT_COMMAND = ["sh", ".config/lefthook/python.sh", "-B", CHECKPOINT_SCRIPT]
 
 
@@ -69,7 +84,8 @@ def read(name):
 
 def licences_of(reuse):
     """Return the licence identifiers that a REUSE.toml text assigns."""
-    return {table["SPDX-License-Identifier"] for table in tomllib.loads(reuse)["annotations"]}
+    names = (name for field in LICENCE_FIELD.findall(reuse) for name in QUOTED.findall(field))
+    return {part for name in names for part in OPERATOR.split(name) if part}
 
 
 def badge_licences(address):
@@ -81,7 +97,7 @@ def badge_licences(address):
 
 def licence_badge_errors(text, page, licences):
     """Return where the one licence badge disagrees with the licences or its page."""
-    badges = [badge for badge in LINKED_IMAGE.findall(text) if badge[0] == "License"]
+    badges = [badge for badge in LINKED_IMAGE.findall(HTML_COMMENT.sub("", text)) if LICENCE_WORD.search(badge[0] + badge[1])]
     if len(badges) != 1 or not licences:
         return [f"{len(badges)} licence badges and {len(licences)} licences found"]
     _, address, target = badges[0]
@@ -93,27 +109,29 @@ def licence_badge_errors(text, page, licences):
     return errors
 
 
-def rule_paragraphs(text):
-    """Return the paragraphs with a rule word, without badges, HTML comments and line breaks."""
+def rule_paragraphs(name, text):
+    """Return the paragraphs that state rules, without badges, HTML comments and line breaks."""
     prose = LINKED_IMAGE.sub("", HTML_COMMENT.sub("", text))
-    paragraphs = (" ".join(paragraph.split()) for paragraph in re.split(r"\n\s*\n", prose))
-    return [paragraph for paragraph in paragraphs if RULE_WORDS.search(paragraph)]
+    paragraphs = [" ".join(paragraph.split()) for paragraph in re.split(r"\n\s*\n", prose)]
+    return [entry for entry in paragraphs if entry and (name == "CONTRIBUTING.md" or RULE_WORDS.search(entry))]
 
 
 def rule_errors(name, text):
-    """Return the rule paragraphs of a file that differ from the pinned ones."""
-    found, pinned = rule_paragraphs(text), RULE_PARAGRAPHS[name]
-    errors = [f"{name}: rule text is not pinned; if it is right, update RULE_PARAGRAPHS: {entry}" for entry in found if entry not in pinned]
-    errors += [f"{name}: pinned rule text is missing: {entry}" for entry in pinned if entry not in found]
-    return errors
+    """Return where the rule paragraphs of a file, in order, differ from the pinned ones."""
+    pairs = zip_longest(rule_paragraphs(name, text), PINNED[name])
+    return [f"{name}: if this text is right, update PINNED: {found!r}, pinned: {pinned!r}" for found, pinned in pairs if found != pinned]
 
 
 def ruleset_errors(ruleset):
-    """Return the rules the pinned paragraphs state and the ruleset does not enforce."""
+    """Return the review rules of CONTRIBUTING.md that the ruleset does not enforce on main."""
     rules = {rule["type"]: rule.get("parameters", {}) for rule in ruleset["rules"]}
     review = rules.get("pull_request", {})
+    branches = ruleset["conditions"]["ref_name"]
     stated = {
-        "active enforcement": ruleset["enforcement"] == "active",
+        "itself by the stated name": ruleset["name"] == "praetor-main-protection",
+        "anything while it is not active": ruleset["enforcement"] == "active",
+        "anything on main": (ruleset["target"], branches["exclude"]) == ("branch", []) and "refs/heads/main" in branches["include"],
+        "required checks": bool(rules.get("required_status_checks", {}).get("required_status_checks")),
         "signed commits": "required_signatures" in rules,
         "linear history": "required_linear_history" in rules,
         "resolved review threads": review.get("required_review_thread_resolution") is True,
@@ -123,15 +141,15 @@ def ruleset_errors(ruleset):
 
 
 def hook_jobs(hook):
-    """Return the jobs of a lefthook hook in either syntax; none if the hook is conditional."""
-    if set(hook) - {"commands", "jobs"}:
+    """Return the jobs of a lefthook hook in either syntax; none if it has a key that may skip it."""
+    if set(hook) - HOOK_KEYS:
         return []
     return [*(hook.get("commands") or {}).values(), *(hook.get("jobs") or [])]
 
 
 def runs_checkpoint(job, event):
     """Return whether an unconditional job runs the checkpoint script for the event."""
-    if set(job) - {"name", "run"}:
+    if set(job) - JOB_KEYS:
         return False
     words = shlex.split(job.get("run", "").replace("--event=", "--event "))
     size = len(CHECKPOINT_COMMAND)
@@ -145,7 +163,7 @@ def checkpoint_errors(hooks, policy):
         return []
     events = ("tool", "stop") if policy["on_stop"] else ("tool",)
     return [
-        f"lefthook.yml does not run the {event} checkpoint"
+        f"lefthook.yml has no job that always runs the {event} checkpoint"
         for event in events
         if not any(runs_checkpoint(job, event) for job in hook_jobs(hooks.get(f"agent-checkpoint-{event}") or {}))
     ]
@@ -162,7 +180,7 @@ class RepositoryTest(unittest.TestCase):
 
     def test_rule_paragraphs(self):
         """The rule paragraphs are the pinned ones."""
-        for name in RULE_PARAGRAPHS:
+        for name in PINNED:
             with self.subTest(name=name):
                 self.assertEqual(rule_errors(name, read(name)), [])
 
@@ -193,7 +211,7 @@ class PlantedFaultTest(unittest.TestCase):
 
     def assertRuleRefused(self, name, faults):
         """Assert each fault in the pinned text of a file is refused."""
-        text = "\n\n".join([*RULE_PARAGRAPHS[name], "## End"])
+        text = "\n\n".join([*PINNED[name], "<!-- ## End -->"])
         self.assertRefused(lambda changed: rule_errors(name, changed), text, faults)
 
     def test_licence_badge(self):
@@ -208,8 +226,17 @@ class PlantedFaultTest(unittest.TestCase):
                 ("](REUSE.toml)", "](LICENSE)"),
                 (self.BADGE, ""),
                 (self.BADGE, self.BADGE * 2),
+                (self.BADGE, f"<!-- {self.BADGE} -->"),
+                (self.BADGE, self.BADGE + "[![Licence](https://img.shields.io/badge/Terms-MIT-blue)](LICENSE)"),
             ],
         )
+
+    def test_licence_fields(self):
+        """Every form REUSE accepts for a licence is read; a comment is not."""
+        for field in ('"A OR B"', '["A", "B"]', "[\n  'A',\n  '(B)',\n]"):
+            with self.subTest(field=field):
+                self.assertEqual(licences_of(f'# SPDX-License-Identifier = "C"\nSPDX-License-Identifier = {field}\n'), {"A", "B"})
+        self.assertEqual(licences_of('SPDX-FileCopyrightText = "A"'), set())
 
     def test_contributing_rules(self):
         """The faults review found, and rules added beside the right ones."""
@@ -221,8 +248,10 @@ class PlantedFaultTest(unittest.TestCase):
                 ("Pull request titles follow", "Commits follow"),
                 ("each review thread is resolved", "every bot comment is resolved"),
                 ("requires zero approvals", "requires one approval"),
-                ("## End", "Comments are all resolved before merge."),
-                ("## End", "Every commit message must use Conventional Commits."),
+                ("<!-- ## End -->", "Comments are all resolved before merge."),
+                ("<!-- ## End -->", "Every commit message must use Conventional Commits."),
+                ("<!-- ## End -->", "Any other sentence."),
+                ("## Commits", "## Obsolete"),
             ],
         )
 
@@ -234,14 +263,16 @@ class PlantedFaultTest(unittest.TestCase):
                 (" (`git commit -S`)", ""),
                 ("signature (`git commit -S`)", "signature (`git commit -s`)"),
                 ("Pull request titles follow", "Commits follow"),
-                ("## End", "The trailer counts as the signature."),
+                ("<!-- ## End -->", "The trailer counts as the signature."),
+                ("<!-- ## End -->", "Pull request titles may take any form."),
+                ("<!-- ## End -->", "Unsigned work is accepted."),
             ],
         )
 
     def test_line_breaks_are_free(self):
         """The same words on other lines pass."""
         name = "CONTRIBUTING.md"
-        self.assertEqual(rule_errors(name, "\n\n".join(RULE_PARAGRAPHS[name]).replace(". ", ".\n")), [])
+        self.assertEqual(rule_errors(name, "\n\n".join(PINNED[name]).replace(". ", ".\n")), [])
 
     def test_ruleset(self):
         """A ruleset without one stated rule is refused."""
@@ -250,6 +281,11 @@ class PlantedFaultTest(unittest.TestCase):
             json.dumps(json.loads(read(".github/rulesets/main.json"))),
             [
                 ('"enforcement": "active"', '"enforcement": "evaluate"'),
+                ('"target": "branch"', '"target": "tag"'),
+                ('"exclude": []', '"exclude": ["refs/heads/main"]'),
+                ("refs/heads/main", "refs/heads/other"),
+                ("praetor-main-protection", "other"),
+                ('"type": "required_status_checks"', '"type": "creation"'),
                 ("required_signatures", "creation"),
                 ("required_linear_history", "creation"),
                 ('"required_review_thread_resolution": true', '"required_review_thread_resolution": false'),
@@ -280,9 +316,9 @@ class PlantedFaultTest(unittest.TestCase):
 
     def test_equal_checkpoint_forms_pass(self):
         """The jobs syntax and --event=stop are the same job; a disabled event needs none."""
-        job = {"name": "checkpoint", "run": self.JOB.replace("--event stop", "--event=stop")}
+        job = {"name": "checkpoint", "run": self.JOB.replace("--event stop", "--event=stop"), "fail_text": "x", "priority": 1}
         self.assertTrue(runs_checkpoint(job, "stop"))
-        self.assertEqual(hook_jobs({"jobs": [job]}), [job])
+        self.assertEqual(hook_jobs({"parallel": False, "jobs": [job]}), [job])
         tool = {"agent-checkpoint-tool": {"jobs": [{"run": self.JOB.replace("stop", "tool")}]}}
         self.assertEqual(checkpoint_errors(tool, {"enabled": True, "on_stop": False}), [])
         self.assertEqual(checkpoint_errors({}, {"enabled": False, "on_stop": True}), [])
