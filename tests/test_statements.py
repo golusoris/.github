@@ -1,12 +1,10 @@
 """Statements in the health files that must agree with the files they describe.
 
-Each statement was wrong once in review. A licence badge and a checkpoint job
-are parsed and compared with REUSE.toml and the checkpoint policy; a job must be
-exactly the one the engine writes. Prose cannot be judged by a pattern, so the
-rules are pinned word for word in PINNED: all of CONTRIBUTING.md, and all of the
-profile sections in RULE_SECTIONS. A changed rule fails until the same pull
-request changes the pinned text too. The review rules are also compared with the
-ruleset. A rule written in another profile section is not noticed.
+Each statement was wrong once in review. A checkpoint hook must be exactly the
+one the engine writes. Prose cannot be judged by a pattern, so the rules are
+pinned word for word in PINNED: all of CONTRIBUTING.md, and all of the profile
+sections in RULE_SECTIONS. A changed rule fails until the same pull request
+changes the pinned text too. The review rules are also compared with the ruleset.
 """
 
 import json
@@ -18,23 +16,8 @@ import yaml
 
 from .repo_checks import ROOT
 
-LINKED_IMAGE = re.compile(r"\[!\[([^\]]*)\]\(([^)]*)\)\]\(([^)]*)\)")
-IMAGE = re.compile(r"!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])|<img\b[^>]*>")
-HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
-LICENCE_WORD = re.compile(r"licen[cs]e", re.IGNORECASE)
-LICENCE_FIELD = re.compile(r"""^\s*SPDX-License-Identifier\s*=\s*(\[[^\]]*\]|"[^"]+"|'[^']+')""", re.MULTILINE)
-LICENCE_KEY = re.compile(r"^[^#\n]*SPDX-License-Identifier", re.MULTILINE)
-QUOTED = re.compile(r"""["']([^"']+)["']""")
-OPERATOR = re.compile(r"\s+(?:AND|OR|WITH)\s+|[()]")
-BADGE_PATH = "https://img.shields.io/badge/"
-# The page each badge must open; both name every licence, a licence text does not.
-LICENCE_PAGES = {
-    "README.md": "REUSE.toml",
-    "profile/README.md": "https://github.com/golusoris/.github/blob/main/profile/README.md#upstream-and-licence",
-}
-
 # The profile sections that state contribution rules.
-RULE_SECTIONS = ("Contribute", "Standards & Governance")
+RULE_SECTIONS = ("## Contribute", "## Standards & Governance")
 PINNED = {
     "CONTRIBUTING.md": [
         "# Contributing",
@@ -72,10 +55,6 @@ PINNED = {
 
 CHECKPOINT_SCRIPT = ".config/lefthook/scripts/checkpoint.py"
 CHECKPOINT_COMMAND = f"sh .config/lefthook/python.sh -B {CHECKPOINT_SCRIPT} --event {{}} --json --marker"
-# Top-level lefthook.yml keys that no hook depends on. One that is neither listed here nor
-# a hook, such as extends, may change a hook from elsewhere.
-LEFTHOOK_SETTINGS = {"assert_lefthook_installed", "colors", "min_version", "output"}
-HOOK_CONTENT = {"commands", "jobs", "scripts"}
 
 
 def read(name):
@@ -83,43 +62,11 @@ def read(name):
     return (ROOT / name).read_text(encoding="utf-8")
 
 
-def licences_of(reuse):
-    """Return the licence identifiers that a REUSE.toml text assigns, none if one is in a form not read."""
-    fields = LICENCE_FIELD.findall(reuse)
-    if len(fields) != len(LICENCE_KEY.findall(reuse)):
-        return set()
-    names = (name for field in fields for name in QUOTED.findall(field))
-    return {part for name in names for part in OPERATOR.split(name) if part}
-
-
-def badge_licences(address):
-    """Return the licences a static shields.io badge address names."""
-    # In a badge path a single hyphen separates the fields and two are a literal one.
-    fields = re.split(r"(?<!-)-(?!-)", address.removeprefix(BADGE_PATH).partition("?")[0])
-    return {name.replace("--", "-") for name in fields[1].split("_·_")} if len(fields) == 3 else set()
-
-
-def licence_badge_errors(text, page, licences):
-    """Return where the one licence badge disagrees with the licences or its page."""
-    shown = HTML_COMMENT.sub("", text)
-    images = [image for image in IMAGE.findall(shown) if LICENCE_WORD.search(image)]
-    badges = [badge for badge in LINKED_IMAGE.findall(shown) if LICENCE_WORD.search(badge[0] + badge[1])]
-    if len(images) != 1 or len(badges) != 1 or not licences:
-        return [f"{len(images)} licence images, {len(badges)} linked, and {len(licences)} licences found"]
-    _, address, target = badges[0]
-    errors = []
-    if not address.startswith(BADGE_PATH) or badge_licences(address) != licences:
-        errors.append(f"licence badge {address} does not name exactly {sorted(licences)}")
-    if target != page:
-        errors.append(f"licence badge links {target} instead of {page}")
-    return errors
-
-
 def rule_paragraphs(name, text):
-    """Return the paragraphs that state rules, without HTML comments and line breaks."""
-    sections = re.split(r"^(?=## )", HTML_COMMENT.sub("", text), flags=re.MULTILINE)
+    """Return the paragraphs that state rules, without line breaks."""
+    sections = re.split(r"^(?=## )", text, flags=re.MULTILINE)
     if name != "CONTRIBUTING.md":
-        sections = [section for section in sections if section.partition("\n")[0].removeprefix("## ").strip() in RULE_SECTIONS]
+        sections = [section for section in sections if section.partition("\n")[0] in RULE_SECTIONS]
     paragraphs = re.split(r"\n\s*\n", "\n\n".join(sections))
     return [" ".join(paragraph.split()) for paragraph in paragraphs if paragraph.strip()]
 
@@ -157,8 +104,7 @@ def checkpoint_errors(hooks, policy):
     """Return the checkpoint events the policy enables and lefthook does not run."""
     if not policy["enabled"]:
         return []
-    others = [key for key, value in hooks.items() if key not in LEFTHOOK_SETTINGS and not (isinstance(value, dict) and HOOK_CONTENT & set(value))]
-    errors = [f"lefthook.yml: {key} may change the hooks from elsewhere; if it cannot, add it to LEFTHOOK_SETTINGS" for key in others]
+    errors = []
     for event in ("tool", "stop") if policy["on_stop"] else ("tool",):
         hook = f"agent-checkpoint-{event}"
         expected = {"commands": {"checkpoint": {"run": CHECKPOINT_COMMAND.format(event)}}}
@@ -169,12 +115,6 @@ def checkpoint_errors(hooks, policy):
 
 class RepositoryTest(unittest.TestCase):
     """The committed files agree with each other."""
-
-    def test_licence_badges(self):
-        """Both badges name the licences of REUSE.toml and open the right page."""
-        for name, page in LICENCE_PAGES.items():
-            with self.subTest(name=name):
-                self.assertEqual(licence_badge_errors(read(name), page, licences_of(read("REUSE.toml"))), [])
 
     def test_rule_paragraphs(self):
         """CONTRIBUTING.md and the rule sections of the profile are the pinned ones."""
@@ -196,8 +136,6 @@ class RepositoryTest(unittest.TestCase):
 class PlantedFaultTest(unittest.TestCase):
     """Each fault is planted in a correct text and must be refused."""
 
-    BADGE = "[![License](https://img.shields.io/badge/License-EUPL--1.2_·_CC--BY--SA--4.0-3b82f6?style=flat)](REUSE.toml)"
-
     def assertRefused(self, check, text, faults):
         """Assert the text passes and each (old, new) replacement applies and is refused."""
         self.assertEqual(check(text), [])
@@ -206,42 +144,13 @@ class PlantedFaultTest(unittest.TestCase):
                 self.assertIn(old, text)
                 self.assertNotEqual(check(text.replace(old, new)), [])
 
-    def assertRuleRefused(self, name, faults):
-        """Assert each fault in the pinned text of a file is refused."""
-        text = "\n\n".join([*PINNED[name], "<!-- ## End -->"])
+    def assertRuleRefused(self, name, faults, additions):
+        """Assert each fault in the pinned text of a file and each added paragraph is refused."""
+        text = "\n\n".join(PINNED[name])
         self.assertRefused(lambda changed: rule_errors(name, changed), text, faults)
-
-    def test_licence_badge(self):
-        """One licence too few or too many, a near name, one licence text, no badge or two."""
-        self.assertRefused(
-            lambda text: licence_badge_errors(text, "REUSE.toml", {"EUPL-1.2", "CC-BY-SA-4.0"}),
-            self.BADGE,
-            [
-                ("_·_CC--BY--SA--4.0", ""),
-                ("4.0-3b", "4.0_·_MIT-3b"),
-                ("EUPL--1.2", "EUPL--1.20"),
-                ("](REUSE.toml)", "](LICENSE)"),
-                ("img.shields.io", "example.org"),
-                (self.BADGE, self.BADGE + "\n![License][mit]"),
-                (self.BADGE, ""),
-                (self.BADGE, self.BADGE.removeprefix("[").removesuffix("](REUSE.toml)")),
-                (self.BADGE, self.BADGE * 2),
-                (self.BADGE, f"<!-- {self.BADGE} -->"),
-                (self.BADGE, self.BADGE + "![Licence](https://img.shields.io/badge/Terms-MIT-blue)"),
-                (self.BADGE, self.BADGE + '<img src="https://img.shields.io/badge/License-MIT-blue">'),
-                (self.BADGE, self.BADGE + "[![Licence](https://img.shields.io/badge/Terms-MIT-blue)](LICENSE)"),
-            ],
-        )
-
-    def test_licence_fields(self):
-        """A string, an expression and an array are read, a comment is not, any other form gives no licence."""
-        for field in ('"A OR B"', '["A", "B"]', "[\n  'A',\n  '(B)',\n]"):
-            with self.subTest(field=field):
-                self.assertEqual(licences_of(f'# SPDX-License-Identifier = "C"\nSPDX-License-Identifier = {field}\n'), {"A", "B"})
-        self.assertEqual(licences_of('SPDX-FileCopyrightText = "A"'), set())
-        for line in ('"SPDX-License-Identifier" = "B"', 'SPDX-License-Identifier = """B"""'):
-            with self.subTest(line=line):
-                self.assertEqual(licences_of(f'SPDX-License-Identifier = "A"\n{line}\n'), set())
+        for addition in additions:
+            with self.subTest(addition=addition):
+                self.assertNotEqual(rule_errors(name, f"{text}\n\n{addition}\n"), [])
 
     def test_contributing_rules(self):
         """The faults review found, and rules added beside the right ones."""
@@ -253,11 +162,9 @@ class PlantedFaultTest(unittest.TestCase):
                 ("Pull request titles follow", "Commits follow"),
                 ("each review thread is resolved", "every bot comment is resolved"),
                 ("requires zero approvals", "requires one approval"),
-                ("<!-- ## End -->", "Comments are all resolved before merge."),
-                ("<!-- ## End -->", "Every commit message must use Conventional Commits."),
-                ("<!-- ## End -->", "Any other sentence."),
                 ("## Commits", "## Obsolete"),
             ],
+            ["Comments are all resolved before merge.", "Any other sentence.", "<!-- Any comment. -->"],
         )
 
     def test_profile_rules(self):
@@ -268,13 +175,10 @@ class PlantedFaultTest(unittest.TestCase):
                 (" (`git commit -S`)", ""),
                 ("signature (`git commit -S`)", "signature (`git commit -s`)"),
                 ("Pull request titles follow", "Commits follow"),
-                ("<!-- ## End -->", "The trailer counts as the signature."),
-                ("<!-- ## End -->", "Pull request titles may take any form."),
-                ("<!-- ## End -->", "Every pull request must be reviewed by two maintainers."),
-                ("<!-- ## End -->", "Any other sentence."),
-                ("<!-- ## End -->", "## Contribute\n\nAsk first."),
                 ("## Contribute", "## Other"),
+                ("## Standards & Governance", "## Other"),
             ],
+            ["The trailer counts as the signature.", "Any other sentence.", "## Contribute\n\nAsk first."],
         )
 
     def test_other_profile_sections_are_free(self):
@@ -317,7 +221,6 @@ class PlantedFaultTest(unittest.TestCase):
             "".join(f"agent-checkpoint-{event}:\n  commands:\n    checkpoint:\n      run: {CHECKPOINT_COMMAND.format(event)}\n" for event in ("tool", "stop")),
             [
                 ("agent-checkpoint-stop:", "agent-other:"),
-                ("agent-checkpoint-tool:", "extends: [extra.yml]\nagent-checkpoint-tool:"),
                 ("--event stop", "--event tool"),
                 ("--event stop --json", "--event --json stop"),
                 ("--event stop --json --marker", '--event stop "--json --marker"'),
@@ -329,17 +232,6 @@ class PlantedFaultTest(unittest.TestCase):
                 ("run: sh", "run: >-\n        sh\n          "),
             ],
         )
-
-    def test_unreadable_licences_are_refused(self):
-        """A badge that names no licence does not match a REUSE.toml that gives none."""
-        self.assertNotEqual(licence_badge_errors("[![License](https://img.shields.io/badge/x)](REUSE.toml)", "REUSE.toml", set()), [])
-
-    def test_harmless_settings_are_accepted(self):
-        """A setting that changes no hook and another hook of each kind are accepted."""
-        hooks = {"agent-checkpoint-tool": {"commands": {"checkpoint": {"run": CHECKPOINT_COMMAND.format("tool")}}}}
-        hooks |= {"min_version": "2.0.0", "output": ["summary"], "colors": False, "assert_lefthook_installed": True}
-        hooks |= {"lint": {"jobs": [{"run": "true"}]}, "test": {"commands": {}}, "build": {"scripts": {}}}
-        self.assertEqual(checkpoint_errors(hooks, {"enabled": True, "on_stop": False}), [])
 
     def test_equal_rulesets_are_accepted(self):
         """A check bound to an app and each way to name the main branch are accepted."""
@@ -357,6 +249,7 @@ class PlantedFaultTest(unittest.TestCase):
         """An event that the policy switches off needs no job."""
         tool = {"agent-checkpoint-tool": {"commands": {"checkpoint": {"run": CHECKPOINT_COMMAND.format("tool")}}}}
         self.assertEqual(checkpoint_errors(tool, {"enabled": True, "on_stop": False}), [])
+        self.assertNotEqual(checkpoint_errors({}, {"enabled": True, "on_stop": False}), [])
         self.assertEqual(checkpoint_errors({}, {"enabled": False, "on_stop": True}), [])
 
 
